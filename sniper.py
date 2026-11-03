@@ -1,10 +1,9 @@
 """
 SNIPER Autius: consulta el calendario cada segundo y, en cuanto salen huecos, reserva.
 
-Objetivo (semana 9-13 nov 2026):
-  2 DOBLES en la semana, en 2 días distintos, con ANTONIO DEL BARRIO o DAVID PIZARRO (estricto).
-  L-J: mañana (las 2 clases terminan como muy tarde a las 09:00, p.ej. 07:30-08:15 + 08:15-09:00)
-       o noche (desde las 19:00). Viernes: desde las 16:00.
+Objetivo (semana 16-20 nov 2026): 1 CLASE SUELTA (queda 1 de saldo).
+  Martes 17 / miércoles 18: mañana acabando <=09:00 con ANTONIO o DAVID, o desde 19:00 con ANTONIO.
+  Viernes 20: desde 16:00 con ANTONIO.
 Se reserva al instante lo que vaya saliendo (los días se abren a mano, poco a poco).
 
 Modos (variable MODE):
@@ -21,27 +20,21 @@ import requests
 
 # ---------------- CONFIGURACIÓN ----------------
 TZ = ZoneInfo("Europe/Madrid")
-WEEK_FROM, WEEK_TO = "2026-11-09", "2026-11-13"
-# Cada objetivo: días (0=lunes) en orden de prioridad con su hora mínima de inicio,
-# horas de inicio exactas permitidas (None = cualquiera), profesor (None = cualquiera) y nº de días.
-# "prefer": profesor preferido (si no hay, vale otro). "max_block": días (0=lunes) en los que
-# se aceptan más de 2 clases seguidas (ej. viernes: hasta 3 -> triple).
-# Semana 9-13 nov. 2 DOBLES en la semana (2 días distintos), con ANTONIO DEL BARRIO o DAVID PIZARRO.
-# Franja por día ("day_windows"): cada ventana puede exigir hora mínima de inicio (smin), hora máxima
-# de inicio (smax) y hora máxima de FIN del bloque (emax). Una clase vale si cae en alguna ventana.
-#   L-J: mañana (las 2 clases acaban como muy tarde a las 09:00) o noche (desde las 19:00).
-#   Viernes: desde las 16:00.
-_LJ = [{"smin": "07:00", "emax": "09:00"}, {"smin": "19:00"}]
+WEEK_FROM, WEEK_TO = "2026-11-16", "2026-11-20"
+# "day_windows": franjas por día. Cada ventana: hora mínima de inicio (smin), máx de inicio (smax),
+# máx de FIN (emax) y profesores permitidos en ESA franja ("teachers"). "single": True -> 1 sola clase.
+# Semana 16-20 nov: 1 CLASE SUELTA (queda 1 de saldo).
+#   Martes 17 / miércoles 18: mañana acabando <=09:00 con ANTONIO o DAVID, o desde 19:00 con ANTONIO.
+#   Viernes 20: desde 16:00 con ANTONIO.
+_TUE_WED = [{"smin": "07:00", "emax": "09:00", "teachers": ["ANTONIO DEL BARRIO", "DAVID PIZARRO"]},
+            {"smin": "19:00", "teachers": ["ANTONIO DEL BARRIO"]}]
 GOALS = [
-    # Lunes 9 es festivo -> fuera. Prioridad: martes, miércoles, viernes y, si no, jueves.
-    # "day_upgrades": [(a_día, desde_día)] -> si sale una doble válida en 'a_día' y tengo una en
-    # 'desde_día', cancela la de 'desde_día' y coge la de 'a_día'. Aquí: pasar del JUEVES al MIÉRCOLES.
-    {"name": "DOBLES", "days": [(1, ""), (2, ""), (4, ""), (3, "")],
-     "day_windows": {1: _LJ, 2: _LJ, 3: _LJ, 4: [{"smin": "16:00"}]},
-     "starts": None, "teacher": None,
-     "prefer": ["ANTONIO DEL BARRIO", "DAVID PIZARRO"], "strict": True,
-     "day_upgrades": [(2, 3)],
-     "max_block": {}, "days_wanted": 2},
+    # Prioridad de días: martes, luego miércoles, luego viernes. En mañana, prefiere 08:15 antes que 07:30.
+    {"name": "SUELTA", "days": [(1, ""), (2, ""), (4, "")],
+     "day_windows": {1: _TUE_WED, 2: _TUE_WED,
+                     4: [{"smin": "16:00", "teachers": ["ANTONIO DEL BARRIO"]}]},
+     "starts": None, "teacher": None, "prefer": [], "strict": False,
+     "single": True, "prefer_start": "08:15", "max_block": {}, "days_wanted": 1},
 ]
 LESSON_TYPE = "class_45"          # clase individual de 45 min
 POLL_SECONDS = 0.4
@@ -171,12 +164,18 @@ def valid(goal, s):
     if not wins:
         return False
     st, en = hhmm(s["startTime"]), hhmm(s["endTime"])
-    in_win = any(st >= w["smin"]
-                 and ("smax" not in w or st <= w["smax"])
-                 and ("emax" not in w or en <= w["emax"]) for w in wins)
+    tname = teacher(s).upper()
+    in_win = False
+    for w in wins:
+        if (st >= w["smin"] and ("smax" not in w or st <= w["smax"])
+                and ("emax" not in w or en <= w["emax"])):
+            tw = w.get("teachers")
+            if tw is None or tname in {x.upper() for x in tw}:
+                in_win = True
+                break
     return (in_win
             and (goal["starts"] is None or st in goal["starts"])
-            and (goal["teacher"] is None or teacher(s).upper() == goal["teacher"])
+            and (goal["teacher"] is None or tname == goal["teacher"])
             and s.get("lessonTypeKey", LESSON_TYPE) == LESSON_TYPE)
 
 
@@ -224,6 +223,19 @@ def plan_goal(goal, all_slots, skip, elapsed=1e9):
     solo si no aparece y ya pasó el margen de espera (GRACE) se acepta otro profe."""
     mine = [s for s in all_slots if s.get("isReservedByMe") and valid(goal, s)]
     free = [s for s in all_slots if not s.get("isReservedByMe") and valid(goal, s) and s["id"] not in skip]
+
+    # Clase suelta: reservar 1 sola clase (no pareja).
+    if goal.get("single"):
+        done = {s["date"] for s in mine}
+        if done:
+            return [], done
+        order = {date_for(wd): i for i, (wd, _) in enumerate(goal["days"])}
+        ps = goal.get("prefer_start")
+        cand = sorted(free, key=lambda s: (order.get(s["date"], 99),
+                                           0 if hhmm(s["startTime"]) == ps else 1,
+                                           s["startTime"]))
+        return ([cand[0]] if cand else []), done
+
     done = {a["date"] for a, _ in find_pairs(mine)}
     need = goal["days_wanted"] - len(done)
     to_book, used = [], set()
