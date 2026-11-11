@@ -1,16 +1,21 @@
 """
-SNIPER Autius: consulta el calendario cada segundo y, en cuanto salen huecos, reserva.
+SNIPER Autius — objetivo semana del 23 nov 2026 (examen martes 24).
 
-Objetivo (semana 16-20 nov 2026): 1 CLASE SUELTA (queda 1 de saldo).
-  Martes 17 / miércoles 18: mañana acabando <=09:00 con ANTONIO o DAVID, o desde 19:00 con ANTONIO.
-  Viernes 20: desde 16:00 con ANTONIO.
-Se reserva al instante lo que vaya saliendo (los días se abren a mano, poco a poco).
+Tengo 2 créditos libres y una clase reservada el VIERNES 20 (tarde).
+Quiero una clase el LUNES 23, por orden de preferencia:
+  1) TRIPLE por la tarde (desde 18:30) con ANTONIO DEL BARRIO   -> cancela el viernes 20 (da el 3er crédito)
+  2) DOBLE  por la tarde (desde 18:30) con ANTONIO DEL BARRIO   -> usa los 2 créditos, mantiene el viernes
+  3) DOBLE  por la mañana (07:30-09:00) con DAVID PIZARRO       -> usa los 2 créditos, mantiene el viernes
+
+El script coge lo MEJOR que haya ya (asegura al menos una doble) y sigue vigilando RUN_MINUTES:
+si cogió una opción peor y luego sale una mejor, se cambia (cancela lo que haga falta y reserva).
+Solo cancela el viernes 20 cuando va a por la TRIPLE.
 
 Modos (variable MODE):
-  probe -> NO reserva nada. Reserva falsa a un id inexistente para ver qué pide la API.
-  dry   -> NO reserva nada. Muestra qué reservaría ahora mismo.
-  live  -> Vigila cada segundo durante RUN_MINUTES y reserva.
-  test  -> RESERVA DE VERDAD 1 sola clase (la primera libre) del día TEST_DATE.
+  probe       -> prueba de reserva a un id falso (no reserva nada).
+  probecancel -> prueba de cancelación a un id falso (no cancela nada).
+  dry         -> muestra qué haría ahora (no toca nada).
+  live        -> vigila cada POLL_SECONDS durante RUN_MINUTES y actúa.
 """
 import os, time, smtplib, datetime as dt
 from concurrent.futures import ThreadPoolExecutor
@@ -20,26 +25,19 @@ import requests
 
 # ---------------- CONFIGURACIÓN ----------------
 TZ = ZoneInfo("Europe/Madrid")
-WEEK_FROM, WEEK_TO = "2026-11-16", "2026-11-20"
-# "day_windows": franjas por día. Cada ventana: hora mínima de inicio (smin), máx de inicio (smax),
-# máx de FIN (emax) y profesores permitidos en ESA franja ("teachers"). "single": True -> 1 sola clase.
-# Semana 16-20 nov: 1 CLASE SUELTA (queda 1 de saldo).
-#   Martes 17 / miércoles 18: mañana acabando <=09:00 con ANTONIO o DAVID, o desde 19:00 con ANTONIO.
-#   Viernes 20: desde 16:00 con ANTONIO.
-_TUE_WED = [{"smin": "07:00", "emax": "09:00", "teachers": ["ANTONIO DEL BARRIO", "DAVID PIZARRO"]},
-            {"smin": "19:00", "teachers": ["ANTONIO DEL BARRIO"]}]
-GOALS = [
-    # Prioridad de días: martes, luego miércoles, luego viernes. En mañana, prefiere 08:15 antes que 07:30.
-    {"name": "SUELTA", "days": [(1, ""), (2, ""), (4, "")],
-     "day_windows": {1: _TUE_WED, 2: _TUE_WED,
-                     4: [{"smin": "16:00", "teachers": ["ANTONIO DEL BARRIO"]}]},
-     "starts": None, "teacher": None, "prefer": [], "strict": False,
-     "single": True, "prefer_start": "08:15", "max_block": {}, "days_wanted": 1},
-]
-LESSON_TYPE = "class_45"          # clase individual de 45 min
-POLL_SECONDS = 0.4
-GRACE_SECONDS = 0                 # 0 = no esperar: coge ya lo que haya (Javier preferido en la misma consulta)
-RUN_MINUTES = float(__import__("os").environ.get("RUN_MINUTES") or 90)   # cuánto rato vigila desde que lo lanzas
+WEEK_FROM, WEEK_TO = "2026-11-20", "2026-11-27"     # abarca viernes 20 y la semana del examen
+MON_DATE = "2026-11-23"                              # lunes (día antes del examen)
+FRI_DATE = "2026-11-20"                              # mi clase actual a sacrificar para la triple
+
+AFT = {"smin": "18:30", "teachers": ["ANTONIO DEL BARRIO"]}            # tarde: desde 18:30, Antonio
+MOR = {"smin": "07:30", "emax": "09:00", "teachers": ["DAVID PIZARRO", "ANTONIO DEL BARRIO"]}  # mañana: 07:30-09:00, David o Antonio
+
+LESSON_TYPE = "class_45"
+POLL_SECONDS = 0.3
+# AGGRESSIVE=True: para mejorar a la tarde, puede cancelar la mañana que ya tengo (hueco de ~1s, riesgo mínimo).
+# AGGRESSIVE=False (seguro): nunca pone en riesgo lo que ya tienes; solo mejora cuando no cuesta nada.
+AGGRESSIVE = True
+RUN_MINUTES = float(os.environ.get("RUN_MINUTES") or 120)   # cuánto rato vigila desde que lo lanzas
 # ------------------------------------------------
 
 BASE = "https://api.autius.com/api"
@@ -90,7 +88,7 @@ def label(s):
     return f"{s['date']} {hhmm(s['startTime'])}-{hhmm(s['endTime'])} · {teacher(s)}"
 
 
-def fetch_week():
+def fetch_slots():
     r = S.get(f"{BASE}/v1/student/lessons/calendar",
               params={"from": WEEK_FROM, "to": WEEK_TO}, timeout=5)
     if r.status_code in (401, 403):
@@ -100,7 +98,7 @@ def fetch_week():
     return r.json().get("slots", [])
 
 
-EXIT_POINTS = {}   # "NOMBRE APELLIDO" -> exitPointId (se carga del booking-catalog)
+EXIT_POINTS = {}
 
 
 def load_exit_points():
@@ -113,70 +111,35 @@ def load_exit_points():
 
 
 def reserve(slot):
-    """Devuelve (ok, status, texto). Si la API pide datos (400/422), reintenta con el punto de salida."""
     url = f"{BASE}/v1/student/lessons/reserve/{slot['id']}"
     try:
         r = S.post(url, json={}, timeout=8)
         if r.status_code in (400, 422):
             ep = EXIT_POINTS.get(teacher(slot).upper()) or next(iter(EXIT_POINTS.values()), None)
-            log(f"Reserva pidió datos [{r.status_code}] {r.text[:200]} -> reintento con exitPointId")
+            log(f"Reserva pidió datos [{r.status_code}] {r.text[:150]} -> reintento con exitPointId")
             r = S.post(url, json={"exitPointId": ep}, timeout=8)
-        return r.ok, r.status_code, r.text[:300]
+        return r.ok, r.status_code, r.text[:200]
     except requests.RequestException as e:
         return False, 0, str(e)
 
 
 def cancel(slot):
-    """Cancela una clase mía. Devuelve (ok, status, texto)."""
     url = f"{BASE}/v1/student/lessons/cancel/{slot['id']}"
     try:
         r = S.post(url, json={}, timeout=8)
-        return r.ok, r.status_code, r.text[:300]
+        return r.ok, r.status_code, r.text[:200]
     except requests.RequestException as e:
         return False, 0, str(e)
 
 
-# ---------------- lógica de selección ----------------
+# ---------------- lógica ----------------
 
-def prefs_of(goal):
-    p = goal.get("prefer")
-    if not p:
-        return set()
-    return {p.upper()} if isinstance(p, str) else {x.upper() for x in p}
-
-
-def is_pref(goal, s):
-    return teacher(s).upper() in prefs_of(goal)
-
-
-def windows_for(goal, date_str):
-    """Ventanas horarias permitidas ese día. None = ese día no vale."""
-    wd = dt.date.fromisoformat(date_str).weekday()
-    dw = goal.get("day_windows")
-    if dw is not None:
-        return dw.get(wd)
-    m = next((mm for d, mm in goal["days"] if d == wd), None)   # compatibilidad: hora mínima simple
-    return [{"smin": m}] if m else None
-
-
-def valid(goal, s):
-    wins = windows_for(goal, s["date"])
-    if not wins:
-        return False
+def fits_win(s, w):
     st, en = hhmm(s["startTime"]), hhmm(s["endTime"])
-    tname = teacher(s).upper()
-    in_win = False
-    for w in wins:
-        if (st >= w["smin"] and ("smax" not in w or st <= w["smax"])
-                and ("emax" not in w or en <= w["emax"])):
-            tw = w.get("teachers")
-            if tw is None or tname in {x.upper() for x in tw}:
-                in_win = True
-                break
-    return (in_win
-            and (goal["starts"] is None or st in goal["starts"])
-            and (goal["teacher"] is None or tname == goal["teacher"])
-            and s.get("lessonTypeKey", LESSON_TYPE) == LESSON_TYPE)
+    if st < w["smin"] or ("smax" in w and st > w["smax"]) or ("emax" in w and en > w["emax"]):
+        return False
+    tws = w.get("teachers")
+    return tws is None or teacher(s).upper() in {t.upper() for t in tws}
 
 
 def is_pair(a, b):
@@ -184,280 +147,156 @@ def is_pair(a, b):
             and hhmm(a["endTime"]) == hhmm(b["startTime"]))
 
 
-def find_pairs(slots):
-    slots = sorted(slots, key=lambda s: (s["date"], s["startTime"]))
-    return [(a, b) for a in slots for b in slots if a is not b and is_pair(a, b)]
-
-
-def best_block(goal, day_slots):
-    """Mejor bloque de clases seguidas del mismo profe en un día: profe preferido > más largo > más temprano."""
-    if not day_slots:
-        return []
-    wd = dt.date.fromisoformat(day_slots[0]["date"]).weekday()
-    max_len = goal["max_block"].get(wd, 2)
-    slots = sorted(day_slots, key=lambda s: s["startTime"])
-    blocks = []
-    for a in slots:                                   # cadena que empieza en a
+def free_block(all_slots, window, length, skip):
+    """Bloque LIBRE de 'length' clases seguidas (mismo profe) en MON_DATE dentro de 'window'."""
+    pool = sorted((s for s in all_slots if s["date"] == MON_DATE and not s.get("isReservedByMe")
+                   and s["id"] not in skip and s.get("lessonTypeKey", LESSON_TYPE) == LESSON_TYPE
+                   and fits_win(s, window)), key=lambda s: s["startTime"])
+    for a in pool:
         chain = [a]
-        while len(chain) < max_len:
-            nxt = next((s for s in slots if is_pair(chain[-1], s)), None)
+        while len(chain) < length:
+            nxt = next((s for s in pool if is_pair(chain[-1], s)), None)
             if not nxt:
                 break
             chain.append(nxt)
-        if len(chain) >= 2:
-            blocks.append(chain)
-    if not blocks:
-        return []
-    blocks.sort(key=lambda c: (0 if is_pref(goal, c[0]) else 1, -len(c), c[0]["startTime"]))
-    return blocks[0]
+        if len(chain) >= length:
+            return chain[:length]
+    return []
 
 
-def date_for(wd):
-    start = dt.date.fromisoformat(WEEK_FROM)
-    return (start + dt.timedelta(days=(wd - start.weekday()) % 7)).isoformat()
+def mine_in(all_slots, date, window=None):
+    return [s for s in all_slots if s.get("isReservedByMe") and s["date"] == date
+            and (window is None or fits_win(s, window))]
 
 
-def plan_goal(goal, all_slots, skip, elapsed=1e9):
-    """Qué reservar ahora para este objetivo. Devuelve (slots a reservar, días ya completos).
-    Si hay profe preferido, primero se busca a ese profe en TODOS los días del objetivo;
-    solo si no aparece y ya pasó el margen de espera (GRACE) se acepta otro profe."""
-    mine = [s for s in all_slots if s.get("isReservedByMe") and valid(goal, s)]
-    free = [s for s in all_slots if not s.get("isReservedByMe") and valid(goal, s) and s["id"] not in skip]
-
-    # Clase suelta: reservar 1 sola clase (no pareja).
-    if goal.get("single"):
-        done = {s["date"] for s in mine}
-        if done:
-            return [], done
-        order = {date_for(wd): i for i, (wd, _) in enumerate(goal["days"])}
-        ps = goal.get("prefer_start")
-        cand = sorted(free, key=lambda s: (order.get(s["date"], 99),
-                                           0 if hhmm(s["startTime"]) == ps else 1,
-                                           s["startTime"]))
-        return ([cand[0]] if cand else []), done
-
-    done = {a["date"] for a, _ in find_pairs(mine)}
-    need = goal["days_wanted"] - len(done)
-    to_book, used = [], set()
-    if need <= 0:
-        return [], done
-    # 1) Días con 1 sola clase mía de este objetivo: buscarle compañera.
-    for m in mine:
-        d = m["date"]
-        if need <= 0 or d in done or d in used:
-            continue
-        mate = next((f for f in free if (is_pair(m, f) or is_pair(f, m))
-                     and (not goal.get("strict") or is_pref(goal, f))), None)
-        if mate:
-            to_book.append(mate); used.add(d); need -= 1
-    # 2) Días nuevos. Mejor bloque de cada día candidato, con y sin el profe preferido.
-    pref = bool(prefs_of(goal))
-    cands = []   # (prioridad_del_día, bloque)
-    for prio, (wd, _) in enumerate(goal["days"]):
-        d = date_for(wd)
-        if d in done or d in used or any(m["date"] == d for m in mine):
-            continue
-        block = best_block(goal, [f for f in free if f["date"] == d])
-        if block and (not goal.get("strict") or is_pref(goal, block[0])):
-            cands.append((prio, block))
-    while need > 0 and cands:
-        pref_cands = [c for c in cands if is_pref(goal, c[1][0])]
-        if pref_cands:                                   # hay con el profe preferido: ese primero
-            prio, block = min(pref_cands, key=lambda c: (c[0], -len(c[1]), c[1][0]["startTime"]))
-        elif pref and elapsed < GRACE_SECONDS:           # aún puede salir el preferido: esperar
-            break
-        else:                                            # sin preferido (o ya esperamos): por prioridad de día
-            prio, block = min(cands, key=lambda c: (c[0], -len(c[1]), c[1][0]["startTime"]))
-        to_book += block; used.add(block[0]["date"]); need -= 1
-        cands = [c for c in cands if c[1][0]["date"] not in used]
-    return to_book, done
+def adjacent_free(all_slots, held_block, window, skip):
+    """Clase LIBRE justo antes o después de mi bloque (para extender doble -> triple)."""
+    pool = [s for s in all_slots if s["date"] == MON_DATE and not s.get("isReservedByMe")
+            and s["id"] not in skip and s.get("lessonTypeKey", LESSON_TYPE) == LESSON_TYPE
+            and fits_win(s, window)]
+    b = sorted(held_block, key=lambda s: s["startTime"])
+    return next((s for s in pool if is_pair(b[-1], s)), None) or \
+           next((s for s in pool if is_pair(s, b[0])), None)
 
 
-def plan(all_slots, skip=frozenset(), elapsed=1e9):
-    """Junta todos los objetivos. Devuelve (slots a reservar, {objetivo: días completos}, ¿todo cumplido?)."""
-    to_book, status, ids = [], {}, set()
-    for g in GOALS:
-        tb, done = plan_goal(g, all_slots, skip | ids, elapsed)
-        to_book += tb; ids |= {s["id"] for s in tb}
-        status[g["name"]] = sorted(done)
-    finished = all(len(status[g["name"]]) >= g["days_wanted"] for g in GOALS)
-    return to_book, status, finished
+def plan_monday(all_slots, skip=frozenset()):
+    """Devuelve la acción {book:[...], cancel:[...]} a ejecutar ahora, o None. Preferencia:
+    triple tarde Antonio > doble tarde Antonio > doble mañana David. Solo cancela el viernes para la triple."""
+    aft = mine_in(all_slots, MON_DATE, AFT)   # mis clases de tarde (Antonio) ya reservadas
+    mor = mine_in(all_slots, MON_DATE, MOR)   # mis clases de mañana (David) ya reservadas
+    fri = mine_in(all_slots, FRI_DATE)        # mi clase del viernes 20
+
+    if len(aft) >= 3:
+        return None                            # ya tengo la triple: objetivo máximo cumplido
+
+    f3 = free_block(all_slots, AFT, 3, skip)
+    if f3 and (AGGRESSIVE or not (aft or mor)):   # triple de tarde libre (en modo seguro, solo si no arriesgo lo que tengo)
+        return {"book": f3, "cancel": list(aft) + list(mor) + list(fri)}
+
+    if len(aft) == 2:                          # tengo doble de tarde; intentar extender a triple
+        add = adjacent_free(all_slots, aft, AFT, skip)
+        if add and fri:                        # la clase contigua está libre y el viernes paga el 3er crédito
+            return {"book": [add], "cancel": list(fri)}
+        return None                            # no se puede mejorar ahora mismo
+
+    f2 = free_block(all_slots, AFT, 2, skip)
+    if f2 and (AGGRESSIVE or not mor):         # doble de tarde libre (en modo seguro no cancelo la mañana que tengo)
+        return {"book": f2, "cancel": list(mor)}   # si tenía la mañana, la cambia; mantiene el viernes
+
+    if len(mor) >= 2:
+        return None                            # ya tengo la doble de mañana y no hay nada mejor ahora
+
+    fm = free_block(all_slots, MOR, 2, skip)
+    if fm:                                     # doble de mañana libre
+        return {"book": fm, "cancel": []}
+
+    return None
 
 
-def plan_upgrades(all_slots, skip=frozenset()):
-    """Para objetivos con 'upgrade_to': si tengo un bloque de OTRO profe y sale uno con el profe
-    preferido ese día, devuelve [{book:[nuevas], cancel:[las mías]}]."""
-    ups = []
-    for g in GOALS:
-        pref = g.get("upgrade_to")
-        if not pref:
-            continue
-        for wd, _ in g["days"]:
-            d = date_for(wd)
-            mine = [s for s in all_slots if s.get("isReservedByMe") and s["date"] == d and valid(g, s)]
-            held_other = [s for s in mine if teacher(s).upper() != pref]
-            have_pref = any(teacher(s).upper() == pref for s in mine)
-            if not held_other or have_pref:
-                continue
-            free_pref = [s for s in all_slots if not s.get("isReservedByMe") and s["date"] == d
-                         and valid(g, s) and teacher(s).upper() == pref and s["id"] not in skip]
-            block = best_block(g, free_pref)
-            if len(block) >= 2:
-                ups.append({"book": block, "cancel": held_other})
-    return ups
-
-
-def plan_day_upgrades(all_slots, skip=frozenset()):
-    """Para objetivos con 'day_upgrades': si tengo una doble válida en 'desde_día' y sale una doble
-    válida (con profe permitido) en 'a_día', devuelve [{book:[a_día], cancel:[desde_día]}]."""
-    ups = []
-    for g in GOALS:
-        for to_wd, from_wd in g.get("day_upgrades", []):
-            d_to, d_from = date_for(to_wd), date_for(from_wd)
-            mine_from = best_block(g, [s for s in all_slots
-                                       if s.get("isReservedByMe") and s["date"] == d_from and valid(g, s)])
-            if len(mine_from) < 2:
-                continue
-            mine_to = best_block(g, [s for s in all_slots
-                                     if s.get("isReservedByMe") and s["date"] == d_to and valid(g, s)])
-            if len(mine_to) >= 2:                       # ya tengo doble ese día: nada que hacer
-                continue
-            free_to = [s for s in all_slots if not s.get("isReservedByMe") and s["date"] == d_to
-                       and valid(g, s) and is_pref(g, s) and s["id"] not in skip]
-            block = best_block(g, free_to)
-            if len(block) >= 2:
-                ups.append({"book": block, "cancel": mine_from})
-    return ups
+def describe(a):
+    return "BOOK " + str([label(s) for s in a["book"]]) + \
+           (" | CANCEL " + str([label(s) for s in a["cancel"]]) if a["cancel"] else " (sin cancelar)")
 
 
 # ---------------- modos ----------------
 
 def probe():
-    fake = {"id": "00000000-0000-0000-0000-000000000000"}
-    ok, st, txt = reserve(fake)
+    ok, st, txt = reserve({"id": "00000000-0000-0000-0000-000000000000"})
     log(f"PROBE reserve -> status {st}: {txt}")
-    log("Semana objetivo ahora mismo:", len(fetch_week()), "slots")
 
 
 def probecancel():
-    fake = {"id": "00000000-0000-0000-0000-000000000000"}
-    ok, st, txt = cancel(fake)
+    ok, st, txt = cancel({"id": "00000000-0000-0000-0000-000000000000"})
     log(f"PROBE cancel -> status {st}: {txt}")
 
 
 def dry():
     load_exit_points()
-    log("Puntos de salida cargados:", len(EXIT_POINTS))
-    slots = fetch_week()
-    to_book, status, _ = plan(slots)
-    log(f"Slots semana: {len(slots)} · completos: {status}")
-    log("Reservaría:", [label(s) for s in to_book] or "nada (todavía no hay huecos válidos)")
+    slots = fetch_slots()
+    a = plan_monday(slots)
+    log(f"Puntos de salida: {len(EXIT_POINTS)} · slots: {len(slots)}")
+    log("Haría ahora:", describe(a) if a else "nada (todavía no hay nada válido el lunes 23)")
 
 
-def test():
-    day = (os.environ.get("TEST_DATE") or "").strip()
-    if not day:
-        raise SystemExit("Falta TEST_DATE (formato 2026-10-07)")
-    load_exit_points()
-    r = S.get(f"{BASE}/v1/student/lessons/calendar", params={"from": day, "to": day}, timeout=10)
-    r.raise_for_status()
-    slots = r.json().get("slots", [])
-    free = sorted([s for s in slots if not s.get("isReservedByMe")], key=lambda s: s["startTime"])
-    log(f"TEST {day}: {len(slots)} slots, {len(free)} libres:", [label(s) for s in free])
-    if not free:
-        log("No hay huecos libres ese día, no reservo nada.")
-        return
-    s = free[0]
-    t = time.time()
-    ok, st, txt = reserve(s)
-    log(f"TEST reserva {'OK' if ok else 'FALLO'} {label(s)} [{st}] en {int((time.time()-t)*1000)} ms -> {txt}")
-    send_email(f"SNIPER Autius TEST: {'OK' if ok else 'FALLO'}", f"{label(s)}\n[{st}] {txt}")
+def do_action(a, booked_log):
+    """Ejecuta una acción. Si hay que cancelar, cancela primero; si falla reservar, recupera lo cancelado."""
+    book, canc = a["book"], a["cancel"]
+    if canc:
+        log("CAMBIO:", describe(a))
+        cres = [cancel(s) for s in canc]
+        for s, (ok, stt, tx) in zip(canc, cres):
+            log(f"  {'cancelada' if ok else 'NO canceló'} {label(s)} [{stt}] {'' if ok else tx}")
+        if not any(ok for ok, _, _ in cres):
+            return False                       # no canceló nada: no sigo (reintenta luego)
+    else:
+        log("RESERVO:", describe(a))
+    with ThreadPoolExecutor(max_workers=len(book)) as ex:
+        res = list(ex.map(reserve, book))
+    if all(ok for ok, _, _ in res):
+        lines = [f"OK {label(s)}" for s in book]
+        for l in lines:
+            log("  " + l)
+        booked_log += lines
+        send_email("SNIPER Autius: reserva hecha",
+                   "\n".join(lines) + "\n\nRevisa: https://app.autius.com/calendario")
+        return True
+    # falló alguna reserva
+    for s, (ok, stt, tx) in zip(book, res):
+        if not ok:
+            log(f"  FALLO reservar {label(s)} [{stt}] {tx}")
+    if canc:                                    # recuperar lo cancelado
+        log("  intento recuperar lo cancelado…")
+        rb = [reserve(s) for s in canc]
+        ok_rb = sum(1 for ok, _, _ in rb if ok)
+        send_email("SNIPER Autius: cambio falló, REVISA",
+                   f"No pude completar el cambio del lunes 23. Recuperé {ok_rb}/{len(canc)} clases.\n"
+                   "Revisa a mano: https://app.autius.com/calendario")
+    return False
 
 
 def live():
     t0 = time.time()
-    S.get(f"{BASE}/auth/get-session", timeout=10)  # calienta conexión y renueva sesión
+    S.get(f"{BASE}/auth/get-session", timeout=10)
     load_exit_points()
-    booked_log, last_beat, fails = [], 0, {}
-    up_next = {}                                   # día -> cuándo reintentar un upgrade
-    has_upgrade = any(g.get("upgrade_to") or g.get("day_upgrades") for g in GOALS)
-    done_emailed = False
+    booked_log, last_beat, next_try = [], 0, 0
     while True:
         if time.time() - t0 > RUN_MINUTES * 60:
             log(f"Pasaron {RUN_MINUTES:g} min, salgo.")
             send_email("SNIPER Autius: terminado", "Resumen:\n" + ("\n".join(booked_log) or "Sin cambios."))
             break
         try:
-            slots = fetch_week()
-            skip = {k for k, n in fails.items() if n >= 3}
-
-            # --- UPGRADES: con saldo 0 hay que CANCELAR primero y reservar justo después ---
-            for up in plan_upgrades(slots, skip) + plan_day_upgrades(slots, skip):
-                d = up["book"][0]["date"]
-                if time.time() < up_next.get(d, 0):
-                    continue
-                log("UPGRADE", d, "cancelo lo anterior y cojo:", [label(s) for s in up["book"]])
-                # 1) cancelar las que tengo para liberar saldo
-                cres = [cancel(s) for s in up["cancel"]]
-                for s, (ok, st, tx) in zip(up["cancel"], cres):
-                    log(f"{'OK cancelada' if ok else 'NO canceló'} {label(s)} [{st}] {'' if ok else tx}")
-                if not any(ok for ok, _, _ in cres):
-                    up_next[d] = time.time() + 20   # no canceló nada: reintentar luego
-                    continue
-                # 2) reservar las del profe preferido
-                with ThreadPoolExecutor(max_workers=len(up["book"])) as ex:
-                    res = list(ex.map(reserve, up["book"]))
-                if all(ok for ok, _, _ in res):
-                    lines = [f"OK upgrade -> {label(s)}" for s in up["book"]]
-                    for l in lines:
-                        log(l)
-                    booked_log += lines
-                    send_email("SNIPER Autius: upgrade a " + teacher(up["book"][0]),
-                               "\n".join(lines) + "\n\nRevisa: https://app.autius.com/calendario")
-                else:
-                    # 3) falló reservar Javier -> intentar recuperar las de Luis
-                    log("UPGRADE: falló reservar el profe preferido, intento recuperar las de antes…")
-                    rb = [reserve(s) for s in up["cancel"]]
-                    ok_rb = sum(1 for ok, _, _ in rb if ok)
-                    msg = (f"No pude pasar a {teacher(up['book'][0])} el {d}. "
-                           f"Recuperé {ok_rb}/{len(up['cancel'])} clases anteriores. "
-                           f"REVISA el calendario a mano.")
-                    log(msg)
-                    send_email("SNIPER Autius: UPGRADE falló, revisa", msg + "\n\nhttps://app.autius.com/calendario")
-                    up_next[d] = time.time() + 30
-
-            to_book, status, finished = plan(slots, skip, elapsed=time.time() - t0)
-            if finished and not has_upgrade:
-                log("¡Todo cumplido!", status)
-                send_email("SNIPER Autius: todo cumplido", f"{status}\n\n" + "\n".join(booked_log))
+            slots = fetch_slots()
+            if len(mine_in(slots, MON_DATE, AFT)) >= 3:
+                log("¡Triple de tarde conseguida! Fin.")
+                send_email("SNIPER Autius: TRIPLE conseguida", "\n".join(booked_log))
                 break
-            if finished and has_upgrade:
-                if not done_emailed:
-                    log("Todo reservado. Sigo vigilando por si sale el profe preferido…", status)
-                    done_emailed = True
-                if time.time() - last_beat > 60:
-                    log("Vigilando upgrade…")
-                    last_beat = time.time()
-                time.sleep(POLL_SECONDS)
-                continue
-            if to_book:
-                log("Reservando:", [label(s) for s in to_book])
-                with ThreadPoolExecutor(max_workers=len(to_book)) as ex:
-                    results = list(ex.map(reserve, to_book))
-                lines = []
-                for s, (ok, st, txt) in zip(to_book, results):
-                    lines.append(f"{'OK ' if ok else 'FALLO'} {label(s)}  [{st}] {'' if ok else txt}")
-                    log(lines[-1])
-                    if not ok:
-                        fails[s["id"]] = fails.get(s["id"], 0) + 1
-                booked_log += lines
-                if any(ok for ok, _, _ in results):
-                    send_email("SNIPER Autius: reservas hechas",
-                               "\n".join(lines) + "\n\nRevisa: https://app.autius.com/calendario")
-                time.sleep(0.2)  # re-evaluar casi inmediatamente
-                continue
-            if time.time() - last_beat > 60:
-                log(f"Vigilando… slots en la semana: {len(slots)}")
+            a = plan_monday(slots)
+            if a and time.time() >= next_try:
+                if not do_action(a, booked_log):
+                    next_try = time.time() + 20          # tras un fallo, espera un poco
+            elif time.time() - last_beat > 60:
+                tengo = mine_in(slots, MON_DATE)
+                log("Vigilando… lunes 23 ahora:", [label(s) for s in tengo] or "sin nada aún")
                 last_beat = time.time()
         except requests.RequestException as e:
             log("Error red:", e)
@@ -465,4 +304,4 @@ def live():
 
 
 if __name__ == "__main__":
-    {"probe": probe, "probecancel": probecancel, "dry": dry, "live": live, "test": test}.get(MODE, live)()
+    {"probe": probe, "probecancel": probecancel, "dry": dry, "live": live}.get(MODE, live)()
