@@ -1,16 +1,17 @@
 """
-SNIPER Autius — semana del 15 dic 2026. Objetivo: DOS clases DOBLES
-(2 clases seguidas con el mismo profe), en días distintos.
+SNIPER Autius — clases de ENERO 2027 (abren el viernes 4 dic a las 15:30).
+Objetivo: 2 dobles (2 clases seguidas con el mismo profe) = 4 clases:
+  - 1 doble el jueves 7 o el viernes 8 de enero (la que salga antes)
+  - 1 doble en la semana del 11
 
-Profes: ANTONIO DEL BARRIO (favorito) o DAVID PIZARRO. Nadie más.
-Ventanas (las dos clases de la doble tienen que caer dentro):
-  mar 15 -> 07:30-09:00  o  desde las 19:00
-  mié 16 -> 07:30-09:00  o  desde las 19:00
-  jue 17 -> 07:30-09:00
-  vie 18 -> desde las 16:00
+Profes: ANTONIO DEL BARRIO o DAVID PIZARRO (valen igual). Nadie más.
+Ventanas (las dos clases de la doble tienen que caber dentro):
+  lun 11, mar 12, mié 13 -> 07:30-09:00  o  desde las 19:00
+  jue 7, jue 14          -> 07:30-09:00
+  vie 8, vie 15          -> desde las 16:00
 
-Coge las dos primeras dobles válidas que salgan (una por día), con Antonio
-o con David, y se para. No cancela ni cambia nada.
+Coge lo primero válido que salga, no cancela ni cambia nada, y se para
+cuando tiene todo. Te manda un email con cada reserva.
 
 Modos (variable MODE):
   dry  -> muestra qué haría ahora (no toca nada).
@@ -24,17 +25,27 @@ import requests
 
 # ---------------- CONFIGURACIÓN ----------------
 TZ = ZoneInfo("Europe/Madrid")
-WEEK_FROM, WEEK_TO = "2026-12-14", "2026-12-19"
+WEEK_FROM, WEEK_TO = "2027-01-07", "2027-01-16"
 
 TEACHERS = ["ANTONIO DEL BARRIO", "DAVID PIZARRO"]   # 1º = favorito
-TARGET = 2          # cuántas dobles quiero (cada una en un día distinto)
+# Cuántas dobles quiero en cada grupo de días (como mucho una doble por día)
+GROUPS = [
+    ({"2027-01-07", "2027-01-08"}, 1),                                         # 1 doble el 7 o el 8
+    ({"2027-01-11", "2027-01-12", "2027-01-13", "2027-01-14", "2027-01-15"}, 1),  # 1 doble semana del 11
+]
 PREFER_FIRST = False  # False: Antonio y David valen igual, coge lo primero que salga y no cambia nada
 
+MANANA = ("07:30", "09:00")
+TARDE = ("19:00", "23:59")
+VIERNES = ("16:00", "23:59")
 WINDOWS = {   # fecha -> lista de (inicio_min, fin_max). Cada clase de la doble debe caber.
-    "2026-12-15": [("07:30", "09:00"), ("19:00", "23:59")],
-    "2026-12-16": [("07:30", "09:00"), ("19:00", "23:59")],
-    "2026-12-17": [("07:30", "09:00")],
-    "2026-12-18": [("16:00", "23:59")],
+    "2027-01-07": [MANANA],            # jueves
+    "2027-01-08": [VIERNES],           # viernes
+    "2027-01-11": [MANANA, TARDE],     # lunes
+    "2027-01-12": [MANANA, TARDE],     # martes
+    "2027-01-13": [MANANA, TARDE],     # miércoles
+    "2027-01-14": [MANANA],            # jueves
+    "2027-01-15": [VIERNES],           # viernes
 }
 
 LESSON_TYPE = "class_45"
@@ -200,18 +211,21 @@ def best_free(slots, exclude_days=()):
 
 
 def plan(slots):
-    """('book', nueva) | ('swap', vieja, nueva) | None"""
+    """('book', nueva) o None: la siguiente doble que falta, grupo por grupo."""
     held = held_doubles(slots)
     days = {b[0]["date"] for b in held}
-    if len(held) < TARGET:
-        cand = best_free(slots, exclude_days=days)
-        return ("book", cand) if cand else None
-    worst = max(held, key=score)
-    other_days = days - {worst[0]["date"]}
-    cand = best_free(slots, exclude_days=other_days)
-    if cand and score(cand) < score(worst):
-        return ("swap", worst, cand)
+    for dates, n in GROUPS:
+        if len([d for d in days if d in dates]) < n:
+            c = [b for b in doubles(slots, reserved=False)
+                 if b[0]["date"] in dates and b[0]["date"] not in days]
+            if c:
+                return ("book", min(c, key=score))
     return None
+
+
+def done(slots):
+    days = {b[0]["date"] for b in held_doubles(slots)}
+    return all(len([d for d in days if d in dates]) >= n for dates, n in GROUPS)
 
 
 def book_block(block):
@@ -284,7 +298,7 @@ def live():
             slots = fetch_slots()
             held = held_doubles(slots)
 
-            if len(held) >= TARGET and all(score(b) == 0 for b in held):
+            if done(slots):
                 msg = "Dobles conseguidas: " + " | ".join(blabel(b) for b in held)
                 log(msg)
                 send_email("SNIPER Autius: objetivo cumplido", msg + "\n\n" + "\n".join(history))
